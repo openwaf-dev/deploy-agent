@@ -110,7 +110,13 @@ pub mod feature {
     pub const OOM_EVENTS: &str = "oom_events";
     /// One-off containers: `AppDeploy::release` (the `releasing` step), `Op::RunOnce` and [`super::Step::Releasing`].
     pub const RUN_ONCE: &str = "run_once";
-    pub const ALL: [&str; 21] = [
+    /// `AppDeploy::prebuilt`: the image was built and its SBOM sent by another server's agent ([`IMAGE_PUSH`]), so
+    /// this agent pulls it and sends no SBOM of its own.
+    pub const PREBUILT: &str = "prebuilt";
+    /// `Op::BuildImage`: the agent builds for other servers and pushes to the image registry it is configured with
+    /// (`OWDEPLOY_IMAGE_REGISTRY`). Announced only when it is configured, so it is not in [`ALL`].
+    pub const IMAGE_PUSH: &str = "image_push";
+    pub const ALL: [&str; 22] = [
         ROUTER,
         BUILD_PACKS,
         COMPOSE,
@@ -132,6 +138,7 @@ pub mod feature {
         EXEC_DEPLOYMENT,
         OOM_EVENTS,
         RUN_ONCE,
+        PREBUILT,
     ];
 }
 kind!(Hello, "hello");
@@ -351,6 +358,11 @@ pub enum Op {
         #[serde(default)]
         names: Option<Vec<String>>,
     },
+    /// Builds a Git source exactly as `DeployApp` does (same builders, build egress proxy, checks and SBOM), then
+    /// pushes the image to this agent's image registry and removes it from the Engine: the image of a deployment
+    /// another server runs ([`AppDeploy::prebuilt`]). Streams like `DeployApp`; output: [`BuildImageOutput`].
+    /// Cancellable. Only to agents with [`feature::IMAGE_PUSH`].
+    BuildImage(ImageBuild),
 }
 
 /// One deployment of one application on this server.
@@ -386,6 +398,37 @@ pub struct AppDeploy {
     /// (`release.failed`) with nothing else changed. Sent only to agents with [`feature::RUN_ONCE`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release: Option<Release>,
+    /// The image was built by another server's agent (`Op::BuildImage`), which sent its SBOM: `source` is a
+    /// `Source::Image` pinned by digest, and this agent pulls it without sending an SBOM. Sent only to agents with
+    /// [`feature::PREBUILT`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prebuilt: bool,
+}
+
+/// The build of a deployment that another server runs ([`Op::BuildImage`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImageBuild {
+    /// The application (or preview) the image is for: the value of [`LABEL_RESOURCE`] while it is built.
+    pub resource: String,
+    /// Deployment id: the value of [`LABEL_DEPLOYMENT`].
+    pub deployment: String,
+    /// A `Source::Git`; anything else is refused.
+    pub source: Source,
+    pub build: BuildSpec,
+}
+
+/// What [`Op::BuildImage`] pushed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildImageOutput {
+    /// The pushed image by digest, as the servers that run it pull it (`<registry>/owd/<resource>@sha256:…`).
+    pub image: String,
+    /// The image's ID (its configuration digest), the same on every Engine that pulls it.
+    pub image_id: String,
+    /// Commit that was built.
+    pub commit: Option<String>,
+    /// Host keys accepted on first use during an SSH clone (`known_hosts` lines), to pin for the next clones.
+    #[serde(default)]
+    pub known_hosts: Vec<String>,
 }
 
 /// A deployment's release command ([`AppDeploy::release`]).
@@ -1455,6 +1498,7 @@ mod tests {
             drain_secs: Some(5),
             strategy: Some(UpdateStrategy::Recreate),
             release: Some(Release { command: vec!["npx".into(), "prisma".into()], timeout_secs: 300 }),
+            prebuilt: false,
         });
         let v = serde_json::to_value(&op).unwrap();
         assert_eq!(v["op"], "deploy_app");

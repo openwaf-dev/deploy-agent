@@ -208,6 +208,7 @@ fn app_deploy(
         drain_secs: Some(1),
         strategy: None,
         release: None,
+        prebuilt: false,
     }
 }
 

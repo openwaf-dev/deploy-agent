@@ -64,6 +64,7 @@ mod oci;
 mod oom;
 mod project;
 mod proxy;
+mod push;
 mod relay;
 mod router;
 mod run;
@@ -332,6 +333,7 @@ async fn execute(op: Op, ev: &Events, cancel: &CancellationToken) -> Outcome {
             app::logs(&resource, tail, follow, since, service.as_deref(), ev, cancel).await
         }
         Op::DeployCompose(c) => return outcome(compose::deploy(&c, ev, cancel).await),
+        Op::BuildImage(b) => return outcome(push::run(&b, ev, cancel).await),
         Op::Exec(spec) => value(exec::exec(&spec, ev, cancel).await),
         Op::RunOnce(spec) => value(run::run_once(&spec, ev, cancel).await),
         Op::DockerInfo => deploy::cancellable(cancel, async { value(docker::info().await) }).await,

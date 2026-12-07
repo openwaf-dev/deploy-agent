@@ -107,6 +107,9 @@ fn validate(d: &AppDeploy) -> Result<(), String> {
         // A redeployment or rollback reuses one of the application's own images, never another image of the server.
         check_image(&d.resource, image)?;
     }
+    if d.prebuilt && !matches!(d.source, Source::Image { .. }) {
+        return Err("a prebuilt image is pulled: its source must be an image".into());
+    }
     if d.run.port == 0 || d.run.publish == Some(0) {
         return Err("invalid port".into());
     }
@@ -162,6 +165,77 @@ pub async fn run(d: &AppDeploy, ev: &Events, cancel: &CancellationToken) -> Resu
     deploy(d, ev, cancel).await.map_err(|e| e.scrubbed(ev))
 }
 
+/// What [`build_git`] built.
+pub(crate) struct Built {
+    pub commit: Option<String>,
+    pub known_hosts: Vec<String>,
+}
+
+/// Fetches a `Source::Git` and builds it into the image `tag` (the `fetching` and `building` steps), then sends the
+/// image's SBOM: the build of a `DeployApp`, and of an `Op::BuildImage` for another server.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn build_git(
+    docker: &Docker,
+    resource: &str,
+    deployment: &str,
+    tag: &str,
+    source: &Source,
+    build: Option<&BuildSpec>,
+    ev: &Events,
+    cancel: &CancellationToken,
+) -> Result<Built, Failure> {
+    let Source::Git { url, reference, auth, ssh, commit: expected } = source else {
+        return Err("only a Git source is built".into());
+    };
+    let spec = build.cloned().unwrap_or(BuildSpec {
+        context: ".".into(),
+        dockerfile: "Dockerfile".into(),
+        args: Default::default(),
+        target: None,
+        no_cache: false,
+        pack: BuildPack::Dockerfile,
+        install_command: None,
+        build_command: None,
+        start_command: None,
+        publish_dir: None,
+        spa: false,
+        untrusted: false,
+        egress: None,
+        registry_auth: Vec::new(),
+    });
+    let repo = Repo {
+        url,
+        reference,
+        creds: Credentials::of(auth.as_ref(), ssh.as_ref()),
+        commit: expected.as_deref(),
+        untrusted: spec.untrusted,
+    };
+    ev.step(Step::Fetching).await;
+    match spec.pack {
+        BuildPack::Dockerfile => {
+            ev.system(format!("Fetching {url} at {reference}")).await;
+            let fetch = git::Fetch {
+                repo,
+                context: &spec.context,
+                dockerfile: &spec.dockerfile,
+                resource,
+                args: spec.args.keys().map(String::as_str).collect(),
+            };
+            let ctx = git::fetch(docker, fetch, ev, cancel).await?;
+            ev.step_after_fetch(Step::Building, ctx.info.clone()).await;
+            let image =
+                crate::builder::build_dockerfile(docker, resource, deployment, tag, &spec, &ctx, ev, cancel).await?;
+            crate::sbom::built(ev, &image, None).await;
+            Ok(Built { commit: Some(ctx.commit.clone()), known_hosts: ctx.known_hosts.clone() })
+        }
+        BuildPack::Railpack | BuildPack::Static => {
+            let b = crate::builder::build(docker, resource, deployment, tag, repo, &spec, ev, cancel).await?;
+            crate::sbom::built(ev, &b.image, None).await;
+            Ok(Built { commit: Some(b.commit), known_hosts: b.known_hosts })
+        }
+    }
+}
+
 async fn deploy(d: &AppDeploy, ev: &Events, cancel: &CancellationToken) -> Result<DeployOutput, Failure> {
     validate(d)?;
     let docker = crate::docker::client()?;
@@ -172,72 +246,21 @@ async fn deploy(d: &AppDeploy, ev: &Events, cancel: &CancellationToken) -> Resul
     // (reference pulled, if pulled).
     let mut sbom_later: Option<Option<String>> = None;
     match &d.source {
-        Source::Git { url, reference, auth, ssh, commit: expected } => {
-            let spec = d.build.clone().unwrap_or(BuildSpec {
-                context: ".".into(),
-                dockerfile: "Dockerfile".into(),
-                args: Default::default(),
-                target: None,
-                no_cache: false,
-                pack: BuildPack::Dockerfile,
-                install_command: None,
-                build_command: None,
-                start_command: None,
-                publish_dir: None,
-                spa: false,
-                untrusted: false,
-                egress: None,
-                registry_auth: Vec::new(),
-            });
-            let repo = Repo {
-                url,
-                reference,
-                creds: Credentials::of(auth.as_ref(), ssh.as_ref()),
-                commit: expected.as_deref(),
-                untrusted: spec.untrusted,
-            };
-            ev.step(Step::Fetching).await;
-            match spec.pack {
-                BuildPack::Dockerfile => {
-                    ev.system(format!("Fetching {url} at {reference}")).await;
-                    let fetch = git::Fetch {
-                        repo,
-                        context: &spec.context,
-                        dockerfile: &spec.dockerfile,
-                        resource: &d.resource,
-                        args: spec.args.keys().map(String::as_str).collect(),
-                    };
-                    let ctx = git::fetch(&docker, fetch, ev, cancel).await?;
-                    commit = Some(ctx.commit.clone());
-                    known_hosts.clone_from(&ctx.known_hosts);
-                    ev.step_after_fetch(Step::Building, ctx.info.clone()).await;
-                    let image = crate::builder::build_dockerfile(
-                        &docker,
-                        &d.resource,
-                        &d.deployment,
-                        tag,
-                        &spec,
-                        &ctx,
-                        ev,
-                        cancel,
-                    )
-                    .await?;
-                    crate::sbom::built(ev, &image, None).await;
-                }
-                BuildPack::Railpack | BuildPack::Static => {
-                    let b = crate::builder::build(&docker, &d.resource, &d.deployment, tag, repo, &spec, ev, cancel)
-                        .await?;
-                    commit = Some(b.commit);
-                    known_hosts = b.known_hosts;
-                    crate::sbom::built(ev, &b.image, None).await;
-                }
-            }
+        Source::Git { .. } => {
+            let built =
+                build_git(&docker, &d.resource, &d.deployment, tag, &d.source, d.build.as_ref(), ev, cancel).await?;
+            commit = built.commit;
+            known_hosts = built.known_hosts;
         }
         Source::Image { image, auth } => {
             ev.step(Step::Pulling).await;
             let reference = pull(&docker, image, auth.as_ref(), None, ev, cancel).await?;
             tag_image(&docker, &reference, tag).await?;
-            sbom_later = Some(Some(reference));
+            // A prebuilt image's SBOM was sent by the agent that built it.
+            match d.prebuilt {
+                true => ev.system("Built by the deployment's build server, which sent its SBOM").await,
+                false => sbom_later = Some(Some(reference)),
+            }
         }
         Source::Local { image } => {
             ev.step(Step::Pulling).await;
@@ -1070,6 +1093,7 @@ mod tests {
             drain_secs: None,
             strategy: None,
             release: None,
+            prebuilt: false,
         }
     }
 

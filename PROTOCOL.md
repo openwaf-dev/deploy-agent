@@ -430,6 +430,7 @@ them in `crates/deploy-agent/src/main.rs` and `crates/deploy-agent/src/app.rs`).
 | `exec` | `resource`, `service`, `command` (argv), `timeout_secs`, `deployment` (`exec_deployment`; omitted when null) | `ExecOutput`: `container_id`, `exit_code`, `timed_out`, `output` (last 64 KiB), `truncated` | `exec` |
 | `run_once` | `resource`, `run`, `image` (`owd/<resource>:<tag>`, on the server), `network`, `command` (argv), `env`, `volumes`, `files`, `memory_bytes`, `cpus`, `labels`, `timeout_secs` (1-86400) | `ExecOutput` (as `exec`; `container_id` of the removed container) | `run_once` |
 | `volume_remove` | `resource`, `names` (null: all) | `{"removed": [names]}` | `volumes` |
+| `build_image` | `ImageBuild`: `resource`, `deployment`, `source` (a Git source), `build` (`BuildSpec`) | `BuildImageOutput`: `image` (`<registry>/owd/<resource>@sha256:…`), `image_id`, `commit`, `known_hosts` | `image_push` |
 
 Notes on specific operations:
 
@@ -464,6 +465,14 @@ Notes on specific operations:
   (and its files) whatever happened; a cancel kills it, `timeout_secs` kills it with `timed_out`. Output lines stream
   as `log` events. A volume must exist and be the application's. At start, the agent removes every one-off container
   an earlier process left.
+- **`build_image`** (`image_push`, from 0.6.0) builds a Git source exactly as `deploy_app` does (same `fetching` and
+  `building` steps, builders, build egress proxy, checks and `sbom` events), then tags the image
+  `<registry>/owd/<resource>:<deployment>`, pushes it to the agent's image registry and removes both names from its
+  Engine (the layers stay in BuildKit's cache). The registry is the agent's own setting, never the control plane's:
+  `OWDEPLOY_IMAGE_REGISTRY` (`host[:port]`, the name the servers that run the image pull from) and
+  `OWDEPLOY_IMAGE_REGISTRY_AUTH_FILE` (one line `username:password`, the credential that pushes, redacted from the
+  operation's lines and errors). The agent announces `image_push` only when both are set and readable. The control
+  plane then sends the server that runs the deployment a `deploy_app` with that image by digest and `prebuilt`.
 - **`app_action`** with `remove` deletes the application's containers (with their anonymous volumes), images, router
   routes and file mounts, and its one-off containers. Named volumes stay (`volume_remove`).
 - **`volume_remove`** is refused while any container of the application exists. It also removes the application's
@@ -496,6 +505,7 @@ Notes on specific operations:
 | `drain_secs` | seconds the previous container keeps serving requests in flight (default 10) |
 | `strategy` | `rolling` (absent: the new container starts next to the running one, the router switches once it is healthy, then the previous one drains and stops) or `recreate` (the running container stops before the new one starts, so two never use the volumes at once; if the new one fails, the previous one is started again) (`recreate`) |
 | `release` | `{"command": [argv], "timeout_secs"}`: the release command (absent: none) (`run_once`) |
+| `prebuilt` | `true` when `source` is an image another agent built and pushed (`build_image`), which also sent its SBOM: the agent pulls it and sends no `sbom` events of its own (`prebuilt`; omitted when false) |
 
 Notes on `AppDeploy` fields:
 
@@ -678,6 +688,8 @@ If a key is lost or leaked, a root user on the server can replace the pinned key
 | `exec_deployment` | `ExecSpec.deployment` (agent 0.5.0) |
 | `oom_events` | `oom_at` in the containers of `AppState` (agent 0.5.0) |
 | `run_once` | `run_once`, `AppDeploy.release` and the `releasing` step (agent 0.5.0) |
+| `prebuilt` | `AppDeploy.prebuilt` (agent 0.6.0) |
+| `image_push` | `build_image`; announced only by an agent with an image registry (agent 0.6.0) |
 
 ## 10. Self-update
 
