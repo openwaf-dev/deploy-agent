@@ -1111,6 +1111,7 @@ mod tests {
             drain_secs: None,
             strategy: None,
             release: None,
+            prebuilt: false,
         });
         Command { id: "cmd_1".into(), op }
     }

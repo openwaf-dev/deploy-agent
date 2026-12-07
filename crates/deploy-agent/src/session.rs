@@ -196,7 +196,7 @@ impl Agent {
             arch: facts.arch,
             kernel: facts.kernel,
             docker: docker::info().await.ok(),
-            features: deploy_proto::msg::feature::ALL.iter().map(|f| f.to_string()).collect(),
+            features: crate::push::features(),
             binary_sha256: self.up.own_sha256(),
             keys: Some(self.ring.id.pinned(None)),
             privileges: Some(self.privileges),
