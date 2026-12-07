@@ -13,7 +13,7 @@ use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
 
 use crate::CANCELLED;
-use crate::docker::{app_repository, message, split_tag, valid_id};
+use crate::docker::{app_repository, message, valid_id};
 use crate::events::Events;
 use crate::failure::Failure;
 
@@ -158,19 +158,36 @@ async fn push(
     }
     let inspected =
         docker.inspect_image(&remote).await.map_err(|e| format!("inspect {remote} after the push: {}", message(&e)))?;
-    let prefix = format!("{remote_repo}@");
-    let digest = inspected
-        .repo_digests
-        .unwrap_or_default()
-        .into_iter()
-        .find(|d| d.starts_with(&prefix) && split_tag(d).1.is_none())
+    let digest = pushed_digest(inspected.repo_digests.unwrap_or_default(), remote_repo)
         .ok_or_else(|| format!("the registry gave no digest for {remote}"))?;
     Ok((digest, inspected.id.unwrap_or_default()))
+}
+
+/// The `<remote_repo>@sha256:…` reference among an image's repository digests.
+fn pushed_digest(repo_digests: Vec<String>, remote_repo: &str) -> Option<String> {
+    repo_digests.into_iter().find(|d| {
+        d.strip_prefix(remote_repo)
+            .and_then(|r| r.strip_prefix("@sha256:"))
+            .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pushed_digest_is_the_remote_repositorys_even_on_a_registry_with_a_port() {
+        let hex = "78d1254ba92ef606d215c36ccdb4eb000af5c0fa06425078086b69234272329b";
+        let repo = "192.0.2.10:5000/owd/app_01";
+        let digests = vec![
+            format!("docker.io/library/app_01@sha256:{hex}"),
+            format!("{repo}x@sha256:{hex}"),
+            format!("{repo}@sha256:{hex}"),
+        ];
+        assert_eq!(pushed_digest(digests, repo), Some(format!("{repo}@sha256:{hex}")));
+        assert_eq!(pushed_digest(vec![format!("{repo}:dep_01"), format!("{repo}@sha256:abc")], repo), None);
+    }
 
     #[test]
     fn registry_hosts_are_names_with_an_optional_port() {
