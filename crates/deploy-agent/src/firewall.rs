@@ -125,6 +125,12 @@ const BLOCKED_V6: [&str; 11] = [
     "ff00::/8",
 ];
 
+/// Where [`FirewallRules::private_egress`] destinations must lie: RFC 1918 and unique local addresses, but cloud
+/// metadata ([`PRIVATE_NEVER`]).
+const PRIVATE: [&str; 4] = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"];
+/// Never reopened by a private destination: AWS's IPv6 metadata service.
+const PRIVATE_NEVER: [&str; 1] = ["fd00:ec2::/32"];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Family {
     V4,
@@ -239,6 +245,9 @@ pub struct Plan {
     /// TCP ports of denied destinations still reachable ([`FirewallRules::deny_except`]), per family.
     pub except_v4: Vec<(String, u16)>,
     pub except_v6: Vec<(String, u16)>,
+    /// Private TCP destinations reachable ([`FirewallRules::private_egress`]), per family.
+    pub private_v4: Vec<(String, u16)>,
+    pub private_v6: Vec<(String, u16)>,
 }
 
 /// A normalized `address/prefix` ([`cidr`]) as its address and prefix length.
@@ -261,7 +270,7 @@ fn overlaps(a: &str, b: &str) -> bool {
 /// Normalizes the sources and denied destinations (address/prefix, network address, deduplicated) and ports.
 /// Anything else is refused: the values end up in an `iptables-restore` script. An exception must lie inside a
 /// denied destination of its family and outside the ranges always refused: it can only reopen one port of what the
-/// control plane itself closed.
+/// control plane itself closed. A private destination must lie inside [`PRIVATE`] and outside [`PRIVATE_NEVER`].
 pub fn plan(r: &FirewallRules) -> Result<Plan, String> {
     let split = |list: &[String], what: &str| -> Result<(Vec<String>, Vec<String>), String> {
         let (mut v4, mut v6) = (Vec::new(), Vec::new());
@@ -294,7 +303,21 @@ pub fn plan(r: &FirewallRules) -> Result<Plan, String> {
         }
         if family == Family::V4 { &mut except_v4 } else { &mut except_v6 }.push((n, e.port));
     }
-    for v in [&mut except_v4, &mut except_v6] {
+    let (mut private_v4, mut private_v6) = (Vec::new(), Vec::new());
+    for e in &r.private_egress {
+        let (family, n) = cidr(&e.cidr).map_err(|err| format!("private egress: {err}"))?;
+        if e.port == 0 {
+            return Err(format!("private egress {n}: invalid port 0"));
+        }
+        if !PRIVATE.iter().any(|p| holds(p, &n)) || PRIVATE_NEVER.iter().any(|p| overlaps(p, &n)) {
+            return Err(format!(
+                "private egress {n}:{}: not inside 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 or fc00::/7",
+                e.port
+            ));
+        }
+        if family == Family::V4 { &mut private_v4 } else { &mut private_v6 }.push((n, e.port));
+    }
+    for v in [&mut except_v4, &mut except_v6, &mut private_v4, &mut private_v6] {
         v.sort();
         v.dedup();
     }
@@ -304,7 +327,54 @@ pub fn plan(r: &FirewallRules) -> Result<Plan, String> {
     }
     ports.sort_unstable();
     ports.dedup();
-    Ok(Plan { v4, v6, ports, deny_v4, deny_v6, except_v4, except_v6 })
+    Ok(Plan { v4, v6, ports, deny_v4, deny_v6, except_v4, except_v6, private_v4, private_v6 })
+}
+
+/// Refuses private destinations that hold one of the server's own addresses (its interfaces, the Deploy networks'
+/// gateways included): the server is reached through INPUT and stays refused anyway, but a list naming it is a
+/// mistake the operator should see.
+pub fn check_own(p: &Plan, own: &[IpAddr]) -> Result<(), String> {
+    for (n, port) in p.private_v4.iter().chain(&p.private_v6) {
+        let len = |a: &IpAddr| if a.is_ipv4() { 32 } else { 128 };
+        if let Some(a) = own.iter().find(|a| holds(n, &format!("{a}/{}", len(a)))) {
+            return Err(format!("private egress {n}:{port}: holds the server's own address {a}"));
+        }
+    }
+    Ok(())
+}
+
+/// The addresses of the server's interfaces.
+fn own_addresses() -> Result<Vec<IpAddr>, String> {
+    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs fills `head` with a list freed below with freeifaddrs, read only meanwhile.
+    if unsafe { libc::getifaddrs(&mut head) } != 0 {
+        return Err(format!("getifaddrs: {}", std::io::Error::last_os_error()));
+    }
+    let mut out = Vec::new();
+    let mut cur = head;
+    while !cur.is_null() {
+        // SAFETY: `cur` is a node of that list; its address, when set, is the sockaddr of its family.
+        unsafe {
+            let ifa = &*cur;
+            if !ifa.ifa_addr.is_null() {
+                match i32::from((*ifa.ifa_addr).sa_family) {
+                    libc::AF_INET => {
+                        let sa = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                        out.push(IpAddr::V4(Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr))));
+                    }
+                    libc::AF_INET6 => {
+                        let sa = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
+                        out.push(IpAddr::V6(Ipv6Addr::from(sa.sin6_addr.s6_addr)));
+                    }
+                    _ => {}
+                }
+            }
+            cur = ifa.ifa_next;
+        }
+    }
+    // SAFETY: `head` came from getifaddrs and is freed once.
+    unsafe { libc::freeifaddrs(head) };
+    Ok(out)
 }
 
 /// What the egress guard covers besides the control plane's rules.
@@ -402,19 +472,28 @@ async fn guard() -> Result<Guard, String> {
     Ok(g)
 }
 
+/// The control plane's destinations of one family in the egress guard.
+#[derive(Debug, Default)]
+pub struct Destinations<'a> {
+    /// Refused ([`FirewallRules::deny`]).
+    pub deny: &'a [String],
+    /// TCP ports of `deny` still reachable, let through before any refusal.
+    pub except: &'a [(String, u16)],
+    /// Private TCP destinations reachable, let through after `deny` and before the private ranges' refusal.
+    pub private: &'a [(String, u16)],
+}
+
 /// The filter table input for `iptables-restore --noflush` (or ip6tables'). Declaring the chains flushes them (or
 /// creates them), so the whole set is replaced in one transaction. `sources` None: published ports are not managed
 /// (no `FirewallSync` yet), nothing is guarded on them and only the router's listeners are let through. The router's
-/// listeners are guarded like the published ports. `deny`: the control plane's refused destinations, of `family`;
-/// `except`: their TCP ports still reachable, let through before any refusal.
+/// listeners are guarded like the published ports. `dest`: the control plane's destinations of `family`.
 pub fn filter_script(
     family: Family,
     sources: Option<&[String]>,
     ports: &[u16],
     ingress: Option<&Ingress>,
     guard: &Guard,
-    deny: &[String],
-    except: &[(String, u16)],
+    dest: &Destinations,
 ) -> String {
     let mut s = format!("*filter\n:{CHAIN} - [0:0]\n:{SOURCES} - [0:0]\n:{EGRESS} - [0:0]\n:{INPUT} - [0:0]\n");
     s.push_str(&format!(":{HOST} - [0:0]\n"));
@@ -460,10 +539,17 @@ pub fn filter_script(
             add(EGRESS, &format!("-d {ns} -p {proto} --dport 53 -j RETURN"));
         }
     }
-    for (c, p) in except {
+    for (c, p) in dest.except {
         add(EGRESS, &format!("-d {c} -p tcp --dport {p} -j RETURN"));
     }
-    for c in deny.iter().cloned().chain(blocked(family)) {
+    for c in dest.deny {
+        add(EGRESS, &format!("-d {c} {}", family.reject()));
+    }
+    // After the control plane's refusals (which keep winning) and before the private ranges'.
+    for (c, p) in dest.private {
+        add(EGRESS, &format!("-d {c} -p tcp --dport {p} -j RETURN"));
+    }
+    for c in blocked(family) {
         add(EGRESS, &format!("-d {c} {}", family.reject()));
     }
     add(INPUT, "-m conntrack --ctstate RELATED,ESTABLISHED -j RETURN");
@@ -994,11 +1080,13 @@ pub(crate) async fn apply_locked(rules: Option<&FirewallRules>, ingress: Option<
     };
     let wanted = plan.is_some() || ingress.is_some() || guard.networks;
     let ports = plan.as_ref().map(|p| p.ports.as_slice()).unwrap_or_default();
-    let (deny_v4, deny_v6) = plan.as_ref().map(|p| (p.deny_v4.as_slice(), p.deny_v6.as_slice())).unwrap_or_default();
-    let (except_v4, except_v6) =
-        plan.as_ref().map(|p| (p.except_v4.as_slice(), p.except_v6.as_slice())).unwrap_or_default();
+    let dest = |v4: bool| match plan.as_ref() {
+        Some(p) if v4 => Destinations { deny: &p.deny_v4, except: &p.except_v4, private: &p.private_v4 },
+        Some(p) => Destinations { deny: &p.deny_v6, except: &p.except_v6, private: &p.private_v6 },
+        None => Destinations::default(),
+    };
     let sources = plan.as_ref().map(|p| p.v4.as_slice());
-    let script = filter_script(Family::V4, sources, ports, ingress, &guard, deny_v4, except_v4) + &nat_script(ingress);
+    let script = filter_script(Family::V4, sources, ports, ingress, &guard, &dest(true)) + &nat_script(ingress);
     let mut wants = vec![Want { family: Family::V4, list: v4.0, restore: v4.1, script, jumps: jumps(Family::V4) }];
     let v6 = backend_v6(v4.0).await;
     if let Some((list, restore)) = v6 {
@@ -1007,7 +1095,7 @@ pub(crate) async fn apply_locked(rules: Option<&FirewallRules>, ingress: Option<
         guarded.sort_unstable();
         guarded.dedup();
         let sources = plan.as_ref().map(|p| p.v6.as_slice());
-        let script = filter_script(Family::V6, sources, &guarded, None, &guard, deny_v6, except_v6);
+        let script = filter_script(Family::V6, sources, &guarded, None, &guard, &dest(false));
         wants.push(Want { family: Family::V6, list, restore, script, jumps: jumps(Family::V6) });
     }
     let repaired = transaction(&Host, &wants, wanted).await?;
@@ -1017,6 +1105,7 @@ pub(crate) async fn apply_locked(rules: Option<&FirewallRules>, ingress: Option<
 /// `FirewallSync`: the new rules, applied with the router's listeners, then kept for the next checks and starts.
 pub async fn sync(r: &FirewallRules) -> Result<Value, String> {
     let p = plan(r)?;
+    check_own(&p, &own_addresses()?)?;
     let _g = crate::router::LOCK.lock().await;
     let ingress = crate::router::ingress().await?;
     let report = apply_locked(Some(r), ingress.as_ref()).await?;
@@ -1026,6 +1115,7 @@ pub async fn sync(r: &FirewallRules) -> Result<Value, String> {
         "applied": true, "backend": report.backend, "ipv6": report.ipv6, "ports": p.ports.len(),
         "router_ports": ingress.map_or(0, |i| i.ports.len()), "denied": p.deny_v4.len() + p.deny_v6.len(),
         "denied_except": p.except_v4.len() + p.except_v6.len(),
+        "private_egress": p.private_v4.len() + p.private_v6.len(),
         "egress_interfaces": report.guard.interfaces(),
     }))
 }
@@ -1159,6 +1249,7 @@ mod tests {
             ports: ports.to_vec(),
             deny: deny.iter().map(|s| s.to_string()).collect(),
             deny_except: Vec::new(),
+            private_egress: Vec::new(),
         }
     }
 
@@ -1179,6 +1270,8 @@ mod tests {
                 deny_v6: vec!["2001:db8:5::/48".into()],
                 except_v4: vec![],
                 except_v6: vec![],
+                private_v4: vec![],
+                private_v6: vec![],
             }
         );
         for bad in ["10.0.0.0/33", "10.0.0.0/8 -j ACCEPT", "1.2.3.4\n-A INPUT -j ACCEPT", "example.com", ""] {
@@ -1222,7 +1315,8 @@ mod tests {
             assert!(with(&["203.0.113.176/28"], &[(bad, 587)]).is_err(), "{bad:?}");
         }
         // The rule comes before every refusal, for TCP and that port only.
-        let s = filter_script(Family::V4, None, &[], None, &guard(), &p.deny_v4, &p.except_v4);
+        let dest = Destinations { deny: &p.deny_v4, except: &p.except_v4, ..Default::default() };
+        let s = filter_script(Family::V4, None, &[], None, &guard(), &dest);
         let egress = chain(&s, EGRESS);
         let pos = |r: &str| egress.iter().position(|x| x == r).unwrap_or_else(|| panic!("{r} missing: {egress:#?}"));
         let open = pos("-d 203.0.113.189/32 -p tcp --dport 587 -j RETURN");
@@ -1230,6 +1324,81 @@ mod tests {
         assert!(open < pos("-d 10.0.0.0/8 -j REJECT --reject-with icmp-admin-prohibited"));
         let returns: Vec<&String> = egress.iter().filter(|r| r.contains("203.0.113.189")).collect();
         assert_eq!(returns.len(), 2, "{returns:?}");
+    }
+
+    fn private(list: &[(&str, u16)]) -> Result<Plan, String> {
+        let mut r = rules(&[], &[], &["203.0.113.176/28"]);
+        r.private_egress =
+            list.iter().map(|(c, p)| deploy_proto::msg::PortException { cidr: c.to_string(), port: *p }).collect();
+        plan(&r)
+    }
+
+    /// Private destinations: inside RFC 1918 or unique local addresses only, never metadata, loopback, CGNAT,
+    /// multicast, public or reserved addresses, nor the server's own addresses.
+    #[test]
+    fn private_egress_stays_inside_the_private_ranges() {
+        let p = private(&[("10.20.30.40", 5432), ("10.20.30.40/32", 5432), ("172.16.5.0/24", 6379), ("fd12::7", 5432)])
+            .unwrap();
+        assert_eq!(p.private_v4, [("10.20.30.40/32".to_string(), 5432), ("172.16.5.0/24".to_string(), 6379)]);
+        assert_eq!(p.private_v6, [("fd12::7/128".to_string(), 5432)]);
+        assert!(private(&[("192.168.10.20", 5432)]).is_ok());
+        for bad in [
+            "203.0.113.9",
+            "8.8.8.8",
+            "127.0.0.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "224.0.0.1",
+            "240.0.0.1",
+            "0.0.0.0",
+            "10.0.0.0/7",
+            "2001:db8::1",
+            "::1",
+            "fe80::1",
+            "fd00:ec2::254",
+            "10.20.30.40 -j ACCEPT",
+            "10.20.30.40\n-A INPUT -j ACCEPT",
+            "db.example.com",
+            "",
+        ] {
+            assert!(private(&[(bad, 5432)]).is_err(), "{bad:?}");
+        }
+        assert!(private(&[("10.20.30.40", 0)]).is_err(), "port 0");
+        let own = |a: &str| vec![a.parse::<IpAddr>().unwrap()];
+        assert!(check_own(&p, &own("10.20.30.41")).is_ok());
+        assert!(check_own(&p, &own("10.20.30.40")).is_err(), "the server's own address");
+        assert!(check_own(&p, &own("172.16.5.1")).is_err(), "a gateway inside a listed range");
+        assert!(check_own(&p, &own("fd12::7")).is_err());
+        assert!(own_addresses().unwrap().contains(&IpAddr::V4(Ipv4Addr::LOCALHOST)), "the interfaces are read");
+        // An older control plane sends none.
+        assert!(plan(&rules(&[], &[], &[])).unwrap().private_v4.is_empty());
+    }
+
+    /// The private destination's TCP port is let through after the control plane's refusals and before the private
+    /// ranges' refusal; the server itself (INPUT) stays refused; the drift check expects the rule.
+    #[test]
+    fn private_egress_returns_before_the_private_ranges_refusal() {
+        let p = private(&[("10.20.30.40", 5432), ("192.168.7.8", 5432)]).unwrap();
+        let dest = Destinations { deny: &p.deny_v4, except: &p.except_v4, private: &p.private_v4 };
+        let s = filter_script(Family::V4, Some(&[]), &[20001], Some(&ingress()), &guard(), &dest);
+        let egress = chain(&s, EGRESS);
+        let pos = |r: &str| egress.iter().position(|x| x == r).unwrap_or_else(|| panic!("{r} missing: {egress:#?}"));
+        let reject = |c: &str| pos(&format!("-d {c} -j REJECT --reject-with icmp-admin-prohibited"));
+        let open = pos("-d 10.20.30.40/32 -p tcp --dport 5432 -j RETURN");
+        let open2 = pos("-d 192.168.7.8/32 -p tcp --dport 5432 -j RETURN");
+        assert!(reject("203.0.113.176/28") < open, "the control plane's refusals keep winning");
+        assert!(open < reject("10.0.0.0/8") && open2 < reject("192.168.0.0/16"));
+        assert!(pos("-m conntrack --ctstate DNAT -j RETURN") < open, "published ports keep their source check");
+        assert_eq!(egress.iter().filter(|r| r.contains("10.20.30.40")).count(), 1, "TCP and that port only");
+        // The server itself is INPUT, not forwarded: nothing private is let through there.
+        assert!(!chain(&s, HOST).iter().chain(&chain(&s, INPUT)).any(|r| r.contains("5432")));
+        assert_eq!(chain(&s, HOST).last().map(String::as_str), Some("-j REJECT --reject-with icmp-admin-prohibited"));
+        let j = jumps(Family::V4);
+        let healthy = listed(&s, &j);
+        assert!(problems(&healthy, &s, &j).is_empty(), "{:?}", problems(&healthy, &s, &j));
+        let lost = healthy.replace("-A OWDEPLOY-EGRESS -d 10.20.30.40/32 -p tcp -m tcp --dport 5432 -j RETURN\n", "");
+        assert_ne!(lost, healthy, "listing format: {healthy}");
+        assert_eq!(problems(&lost, &s, &j), ["rules of OWDEPLOY-EGRESS differ"]);
     }
 
     fn ingress() -> Ingress {
@@ -1252,8 +1421,14 @@ mod tests {
     #[test]
     fn scripts_guard_published_ports_and_route_the_router_listeners() {
         let sources = ["198.51.100.0/24".to_string()];
-        let s =
-            filter_script(Family::V4, Some(&sources), &[20001, 20002], Some(&ingress()), &Guard::default(), &[], &[]);
+        let s = filter_script(
+            Family::V4,
+            Some(&sources),
+            &[20001, 20002],
+            Some(&ingress()),
+            &Guard::default(),
+            &Destinations::default(),
+        );
         assert!(s.starts_with(
             "*filter\n:OWDEPLOY - [0:0]\n:OWDEPLOY-SRC - [0:0]\n:OWDEPLOY-EGRESS - [0:0]\n:OWDEPLOY-IN - [0:0]\n\
              :OWDEPLOY-HOST - [0:0]\n"
@@ -1286,11 +1461,11 @@ mod tests {
         );
         // No sources: published ports are closed to everyone rather than open.
         assert!(
-            filter_script(Family::V4, Some(&[]), &[20001], None, &Guard::default(), &[], &[])
+            filter_script(Family::V4, Some(&[]), &[20001], None, &Guard::default(), &Destinations::default())
                 .ends_with("-A OWDEPLOY-SRC -j DROP\nCOMMIT\n")
         );
         // Not managed: nothing guarded, the listeners let through.
-        let open = filter_script(Family::V4, None, &[], Some(&ingress()), &Guard::default(), &[], &[]);
+        let open = filter_script(Family::V4, None, &[], Some(&ingress()), &Guard::default(), &Destinations::default());
         assert!(!open.contains("-j OWDEPLOY-SRC") && open.contains("--ctorigdstport 20003 -j ACCEPT"));
         assert_eq!(
             nat_script(Some(&ingress())),
@@ -1305,7 +1480,8 @@ mod tests {
     #[test]
     fn egress_guard_refuses_metadata_private_ranges_and_the_host() {
         let deny = ["203.0.113.9/32".to_string()];
-        let s = filter_script(Family::V4, None, &[], None, &guard(), &deny, &[]);
+        let s =
+            filter_script(Family::V4, None, &[], None, &guard(), &Destinations { deny: &deny, ..Default::default() });
         let main = chain(&s, CHAIN);
         assert!(main.contains(&"-i owd+ -j OWDEPLOY-EGRESS".into()));
         assert!(main.contains(&"-i br-0123456789ab -j OWDEPLOY-EGRESS".into()), "an older Deploy network");
@@ -1351,8 +1527,9 @@ mod tests {
     fn ipv6_rules_match_ipv4() {
         let sources = ["2001:db8:e::/48".to_string()];
         let deny = ["2001:db8:c::/48".to_string()];
-        let s = filter_script(Family::V6, Some(&sources), &[20001, 20003], None, &guard(), &deny, &[]);
-        let v4 = filter_script(Family::V4, Some(&[]), &[20001, 20003], None, &guard(), &[], &[]);
+        let dest = Destinations { deny: &deny, ..Default::default() };
+        let s = filter_script(Family::V6, Some(&sources), &[20001, 20003], None, &guard(), &dest);
+        let v4 = filter_script(Family::V4, Some(&[]), &[20001, 20003], None, &guard(), &Destinations::default());
         assert_eq!(declared(&s), declared(&v4), "same chains in both families");
         assert!(
             chain(&s, CHAIN)
@@ -1482,8 +1659,9 @@ mod tests {
     #[test]
     fn repair_detects_flushed_chains_and_lost_jumps_only() {
         let sources = ["198.51.100.0/24".to_string()];
-        let script = filter_script(Family::V4, Some(&sources), &[20001], Some(&ingress()), &guard(), &[], &[])
-            + &nat_script(Some(&ingress()));
+        let script =
+            filter_script(Family::V4, Some(&sources), &[20001], Some(&ingress()), &guard(), &Destinations::default())
+                + &nat_script(Some(&ingress()));
         let j = jumps(Family::V4);
         let healthy = listed(&script, &j);
         assert_eq!(problems(&healthy, &script, &j), Vec::<String>::new());
@@ -1511,14 +1689,15 @@ mod tests {
         assert_eq!(problems(&no_input, &script, &j), ["jump INPUT → OWDEPLOY-IN missing"]);
 
         let moved = Ingress { ip: Ipv4Addr::new(172, 18, 0, 3), ..ingress() };
-        let now = filter_script(Family::V4, Some(&sources), &[20001], Some(&moved), &guard(), &[], &[])
+        let now = filter_script(Family::V4, Some(&sources), &[20001], Some(&moved), &guard(), &Destinations::default())
             + &nat_script(Some(&moved));
         assert_eq!(problems(&healthy, &now, &j), ["rules of OWDEPLOY differ", "rules of OWDEPLOY-NAT differ"]);
 
         let mut more = guard();
         more.bridges.push("br-fedcba987654".into());
-        let now = filter_script(Family::V4, Some(&sources), &[20001], Some(&ingress()), &more, &[], &[])
-            + &nat_script(Some(&ingress()));
+        let now =
+            filter_script(Family::V4, Some(&sources), &[20001], Some(&ingress()), &more, &Destinations::default())
+                + &nat_script(Some(&ingress()));
         assert_eq!(
             problems(&healthy, &now, &j),
             ["rules of OWDEPLOY differ", "rules of OWDEPLOY-EGRESS differ", "rules of OWDEPLOY-IN differ"]
@@ -1530,7 +1709,7 @@ mod tests {
             healthy.replace("-A OWDEPLOY-EGRESS -d 169.254.0.0/16 -j REJECT --reject-with icmp-admin-prohibited\n", "");
         assert_eq!(problems(&open, &script, &j), ["rules of OWDEPLOY-EGRESS differ"], "metadata reopened");
 
-        let s6 = filter_script(Family::V6, Some(&[]), &[20001], None, &guard(), &[], &[]);
+        let s6 = filter_script(Family::V6, Some(&[]), &[20001], None, &guard(), &Destinations::default());
         let j6 = jumps(Family::V6);
         assert_eq!(problems(&listed(&s6, &j6), &s6, &j6), Vec::<String>::new());
         assert_eq!(
@@ -1600,12 +1779,19 @@ mod tests {
 
     fn v4_script(ports: &[u16]) -> String {
         let sources = ["198.51.100.0/24".to_string()];
-        filter_script(Family::V4, Some(&sources), ports, Some(&ingress()), &guard(), &[], &[])
+        filter_script(Family::V4, Some(&sources), ports, Some(&ingress()), &guard(), &Destinations::default())
             + &nat_script(Some(&ingress()))
     }
 
     fn v6_script(ports: &[u16]) -> String {
-        filter_script(Family::V6, Some(&["2001:db8:e::/48".to_string()]), ports, None, &guard(), &[], &[])
+        filter_script(
+            Family::V6,
+            Some(&["2001:db8:e::/48".to_string()]),
+            ports,
+            None,
+            &guard(),
+            &Destinations::default(),
+        )
     }
 
     /// After a flush, the one restore input recreates `DOCKER-USER` and every jump, each in its table's commit;

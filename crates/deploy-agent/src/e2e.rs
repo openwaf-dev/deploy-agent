@@ -2937,6 +2937,7 @@ fn rules(allow: &str, ports: &[u16], deny: &[&str]) -> FirewallRules {
         ports: ports.to_vec(),
         deny: deny.iter().map(|d| d.to_string()).collect(),
         deny_except: Vec::new(),
+        private_egress: Vec::new(),
     }
 }
 

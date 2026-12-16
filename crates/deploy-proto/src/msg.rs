@@ -102,6 +102,8 @@ pub mod feature {
     pub const DIAGNOSTICS: &str = "diagnostics";
     /// `FirewallRules::deny_except`: TCP ports of protected destinations the containers may still reach.
     pub const DENY_EXCEPTIONS: &str = "deny_exceptions";
+    /// `FirewallRules::private_egress`: private TCP destinations the containers may reach (set by the operator).
+    pub const PRIVATE_EGRESS: &str = "private_egress";
     /// `RunSpec::no_init`: the container runs without Docker's init process.
     pub const NO_INIT: &str = "no_init";
     /// `ExecSpec::deployment`: the command runs in that deployment's container when it runs.
@@ -116,7 +118,7 @@ pub mod feature {
     /// `Op::BuildImage`: the agent builds for other servers and pushes to the image registry it is configured with
     /// (`OWDEPLOY_IMAGE_REGISTRY`). Announced only when it is configured, so it is not in [`ALL`].
     pub const IMAGE_PUSH: &str = "image_push";
-    pub const ALL: [&str; 22] = [
+    pub const ALL: [&str; 23] = [
         ROUTER,
         BUILD_PACKS,
         COMPOSE,
@@ -139,6 +141,7 @@ pub mod feature {
         OOM_EVENTS,
         RUN_ONCE,
         PREBUILT,
+        PRIVATE_EGRESS,
     ];
 }
 kind!(Hello, "hello");
@@ -1232,6 +1235,13 @@ pub struct FirewallRules {
     /// Sent only to agents with [`feature::DENY_EXCEPTIONS`]; older agents ignore it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deny_except: Vec<PortException>,
+    /// Private TCP destinations the containers may reach (the server's database on the provider's private network),
+    /// set per server by the platform's operator only. Each lies inside 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 or
+    /// fc00::/7 (not fd00:ec2::/32) and names none of the server's own addresses, else the rules are refused. The
+    /// server itself stays refused whatever it lists. Sent only to agents with [`feature::PRIVATE_EGRESS`]; older
+    /// agents ignore it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub private_egress: Vec<PortException>,
 }
 
 /// A destination (a CIDR, usually one address) and TCP port excepted from [`FirewallRules::deny`].
