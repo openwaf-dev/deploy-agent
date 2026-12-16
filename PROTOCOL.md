@@ -424,7 +424,7 @@ them in `crates/deploy-agent/src/main.rs` and `crates/deploy-agent/src/app.rs`).
 | `app_status` | `resource`, `probes` (`diagnostics`; omitted when empty): `[{"service", "port", "network"}]` | `AppState`: `containers[]` of `id`, `deployment`, `image`, `state`, `health`, `started_at`, and with `diagnostics` `service`, `exit_code`, `oom_killed`, `restart_count`, `finished_at`, and with `oom_events` `oom_at` (the last out-of-memory kill of the container in the last 15 minutes, from Docker's `oom` events, see below; Docker clears `oom_killed` when it restarts a container); `probes[]` (`diagnostics`): `{"service", "port", "status", "error"}`, in the order asked: `status` is the HTTP status of any answer to `GET /` at the address the service's current container has on `network`, `error` one of `refused`, `timeout`, `no_address`, `other` when nothing answered | — |
 | `app_logs` | `resource`, `tail`, `follow`, `since` (Unix s or null), `service` | lines streamed as `log` events (while `follow`, until cancelled), then `{"lines": n}` | — |
 | `image_prune` | `resource`, `keep` (image tags to keep: rollback targets) | `{"removed": [images]}` | — |
-| `firewall_sync` | `allow` (CIDRs), `ports`, `deny` (CIDRs), `deny_except` (`[{"cidr", "port"}]`, `deny_exceptions`) | `{"applied": true, "backend", "ipv6", "ports", "router_ports", "denied", "denied_except", "egress_interfaces"}` | — |
+| `firewall_sync` | `allow` (CIDRs), `ports`, `deny` (CIDRs), `deny_except` (`[{"cidr", "port"}]`, `deny_exceptions`), `private_egress` (`[{"cidr", "port"}]`, `private_egress`) | `{"applied": true, "backend", "ipv6", "ports", "router_ports", "denied", "denied_except", "private_egress", "egress_interfaces"}` | — |
 | `router_sync` | `RouterConfig` (below) | `RouterState`: `listeners`, `active`, `pending`, `tls_listeners`, `certificates` | `router` |
 | `deploy_compose` | `ComposeDeploy` (below) | `ComposeOutput`: `project`, `services[]` (`service`, `container_id`, `image`, `state`), `commit`, `known_hosts` | `compose` |
 | `exec` | `resource`, `service`, `command` (argv), `timeout_secs`, `deployment` (`exec_deployment`; omitted when null) | `ExecOutput`: `container_id`, `exit_code`, `timed_out`, `output` (last 64 KiB), `truncated` | `exec` |
@@ -482,7 +482,12 @@ Notes on specific operations:
   network", RFC 1918, CGNAT, loopback, link-local including cloud metadata, IETF assignments, benchmarking, multicast,
   reserved, and their NAT64 forms). Each `deny_except` entry (feature `deny_exceptions`, agent 0.5.0) lets the
   containers reach one TCP port of a `deny` destination again; it must lie inside a `deny` CIDR of its family and
-  outside the ranges always refused, else the whole operation is refused and the previous rules stay.
+  outside the ranges always refused, else the whole operation is refused and the previous rules stay. Each
+  `private_egress` entry (feature `private_egress`, agent 0.7.0) lets the containers reach one TCP port of a private
+  destination (the server's database on the provider's private network); it must lie inside 10.0.0.0/8,
+  172.16.0.0/12, 192.168.0.0/16 or fc00::/7, outside fd00:ec2::/32, and hold none of the server's own interface
+  addresses, else the whole operation is refused. Its `RETURN` comes after the `deny` refusals and before those of
+  the ranges always refused; the server itself (its addresses and the networks' gateways) stays refused.
 - **`router_sync`** replaces the whole configuration of the per-server router (Caddy). A resource that is not listed
   loses its routes and listeners. This operation is never abandoned halfway.
 - **`oom_at`** (`oom_events`). Agent 0.5.0 read Docker's backlog of events at each `app_status`; Docker keeps only
@@ -684,6 +689,7 @@ If a key is lost or leaked, a root user on the server can replace the pinned key
 | `recreate` | `AppDeploy.strategy` `recreate` |
 | `diagnostics` | `Cause` on `command_result` errors, `DeployOutput.warning`, `app_status` `probes` and the container facts of `AppState` (agent 0.4.0) |
 | `deny_exceptions` | `firewall_sync` `deny_except`: TCP ports of denied destinations left reachable (agent 0.5.0) |
+| `private_egress` | `firewall_sync` `private_egress`: private TCP destinations the containers may reach (agent 0.7.0) |
 | `no_init` | `RunSpec.no_init` (agent 0.5.0) |
 | `exec_deployment` | `ExecSpec.deployment` (agent 0.5.0) |
 | `oom_events` | `oom_at` in the containers of `AppState` (agent 0.5.0) |
